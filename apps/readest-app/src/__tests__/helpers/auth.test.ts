@@ -441,32 +441,31 @@ describe('handleAuthCallback', () => {
   });
 });
 
-// clearStoredAuthSession walks Object.keys(localStorage), so the stub reports
-// stored keys as own properties.
+// clearStoredAuthSession walks Object.keys(localStorage) and bails out without
+// a window, so the stub reports stored keys as own properties and provides one.
 const stubLocalStorage = () => {
   const store = new Map<string, string>();
-  vi.stubGlobal(
-    'localStorage',
-    new Proxy(
-      {
-        getItem: (key: string) => store.get(key) ?? null,
-        setItem: (key: string, value: string) => void store.set(key, value),
-        removeItem: (key: string) => void store.delete(key),
-        clear: () => store.clear(),
-        key: (index: number) => Array.from(store.keys())[index] ?? null,
-        get length() {
-          return store.size;
-        },
+  const storage = new Proxy(
+    {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => void store.set(key, value),
+      removeItem: (key: string) => void store.delete(key),
+      clear: () => store.clear(),
+      key: (index: number) => Array.from(store.keys())[index] ?? null,
+      get length() {
+        return store.size;
       },
-      {
-        ownKeys: () => Array.from(store.keys()),
-        getOwnPropertyDescriptor: (target, key) =>
-          store.has(key as string)
-            ? { value: store.get(key as string), enumerable: true, configurable: true }
-            : Reflect.getOwnPropertyDescriptor(target, key),
-      },
-    ),
+    },
+    {
+      ownKeys: () => Array.from(store.keys()),
+      getOwnPropertyDescriptor: (target, key) =>
+        store.has(key as string)
+          ? { value: store.get(key as string), enumerable: true, configurable: true }
+          : Reflect.getOwnPropertyDescriptor(target, key),
+    },
   );
+  vi.stubGlobal('localStorage', storage);
+  vi.stubGlobal('window', { localStorage: storage });
 };
 
 describe('clearAuthSessionForServerChange', () => {
