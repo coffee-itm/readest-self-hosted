@@ -1,0 +1,306 @@
+# Universal self-hosted Android APK for Readest (fork: readest-self-hosted).
+#
+# Builds the self-host client (custom server URL -> your own Supabase backend)
+# on a GitHub runner, signs it with the keystore held in this repository's
+# actions secrets, verifies package id / version / ABIs / signature, and
+# uploads the APK(s) as workflow artifacts.
+#
+# Required repo secrets:
+#   ANDROID_KEYSTORE_BASE64     base64 -w0 of the .jks/.p12 keystore
+#   ANDROID_KEYSTORE_PASSWORD   keystore store password
+#   ANDROID_KEY_ALIAS           key alias inside the keystore
+#   ANDROID_KEY_PASSWORD        key password
+#
+# Updater signing keys are generated per run (kept stable only if the optional
+# TAURI_SIGNING_PRIVATE_KEY / TAURI_SIGNING_PRIVATE_KEY_PASSWORD secrets exist).
+name: Selfhost Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Which APKs to build
+        required: false
+        default: universal
+        type: choice
+        options:
+          - universal
+          - split
+          - both
+      version:
+        description: Version override (defaults to apps/readest-app/package.json)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  APP_DIR: apps/readest-app
+  NDK_VERSION: 28.2.13676358
+  NODE_OPTIONS: --max-old-space-size=8192
+  SELFHOST_PRODUCT_NAME: Readest Selfhost
+  SELFHOST_APP_IDENTIFIER: com.readest.selfhost
+  SELFHOST_RELEASE_VERSION: ${{ inputs.version }}
+  TAURI_UPDATER_ENDPOINT: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
+
+jobs:
+  build-android:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Initialize git submodules
+        run: git submodule update --init --recursive
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+
+      - name: Install Android NDK
+        run: sdkmanager "ndk;$NDK_VERSION"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --prefer-offline
+
+      - name: Apply version override
+        if: env.SELFHOST_RELEASE_VERSION != ''
+        run: |
+          set -euo pipefail
+          cd "$APP_DIR"
+          node -e '
+            const fs = require("node:fs");
+            const version = process.env.SELFHOST_RELEASE_VERSION;
+            if (!/^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$/.test(version)) {
+              throw new Error(`Invalid version: ${version}`);
+            }
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            pkg.version = version;
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+          '
+
+      - name: Setup app vendors
+        run: pnpm --filter @readest/readest-app setup-vendors
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-selfhost-universal-cargo
+
+      - name: Resolve updater signing key
+        id: signer
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            key_path="$RUNNER_TEMP/updater.key"
+            printf '%s\n' "$TAURI_SIGNING_PRIVATE_KEY" > "$key_path"
+            echo "key_path=$key_path" >> "$GITHUB_OUTPUT"
+            echo "password=${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" >> "$GITHUB_OUTPUT"
+            echo "Reusing the repository updater signing key."
+          else
+            pnpm tauri signer generate -w "$RUNNER_TEMP/updater.key" -p '' -f
+            echo "key_path=$RUNNER_TEMP/updater.key" >> "$GITHUB_OUTPUT"
+            echo "password=" >> "$GITHUB_OUTPUT"
+            echo "Generated a throwaway updater signing key for this run."
+          fi
+          echo "pubkey=$(cat "$RUNNER_TEMP/updater.key.pub")" >> "$GITHUB_OUTPUT"
+
+      - name: Patch tauri config for self-host
+        env:
+          TAURI_UPDATER_PUBKEY: ${{ steps.signer.outputs.pubkey }}
+        run: |
+          set -euo pipefail
+          cd "$APP_DIR"
+          pnpm patch-tauri-selfhost
+
+      - name: Initialize signed Android project
+        env:
+          TAURI_UPDATER_PUBKEY: ${{ steps.signer.outputs.pubkey }}
+        run: |
+          set -euo pipefail
+          cd "$APP_DIR"
+          rm -rf src-tauri/gen/android
+          pnpm tauri android init
+          pnpm tauri icon ../../data/icons/readest-book.png
+          pushd src-tauri/gen/android
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("app/build.gradle.kts")
+          text = path.read_text()
+
+
+          def find_block(source, marker):
+              start = source.find(marker)
+              if start == -1:
+                  raise SystemExit(f"Expected Gradle block was not found: {marker}")
+              open_brace = source.find("{", start)
+              if open_brace == -1:
+                  raise SystemExit(f"Expected Gradle block opening brace was not found: {marker}")
+              depth = 0
+              for index in range(open_brace, len(source)):
+                  char = source[index]
+                  if char == "{":
+                      depth += 1
+                  elif char == "}":
+                      depth -= 1
+                      if depth == 0:
+                          return start, open_brace, index
+              raise SystemExit(f"Expected Gradle block closing brace was not found: {marker}")
+
+
+          signing_config = '''
+                  create("selfhostRelease") {
+                      keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+                      keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+                      storeFile = file(System.getenv("ANDROID_KEYSTORE_PATH") ?: error("ANDROID_KEYSTORE_PATH is required"))
+                      storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                  }
+          '''
+          if 'create("selfhostRelease")' not in text:
+              if "    signingConfigs {" in text:
+                  _, open_brace, _ = find_block(text, "    signingConfigs")
+                  text = text[: open_brace + 1] + signing_config + text[open_brace + 1 :]
+              else:
+                  signing_block = f"    signingConfigs {{{signing_config}    }}\n"
+                  build_types_index = text.find("    buildTypes {")
+                  if build_types_index == -1:
+                      raise SystemExit("Expected Android buildTypes block was not found")
+                  text = text[:build_types_index] + signing_block + text[build_types_index:]
+
+          release_assignment = '''
+                      signingConfig = signingConfigs.getByName("selfhostRelease")
+          '''
+          if 'signingConfigs.getByName("selfhostRelease")' not in text:
+              _, _, release_close = find_block(text, 'getByName("release")')
+              text = text[:release_close] + release_assignment + text[release_close:]
+
+          if 'missingDimensionStrategy("store", "foss")' not in text:
+              _, default_config_open, _ = find_block(text, "    defaultConfig")
+              dimension_strategy = '''
+                  missingDimensionStrategy("store", "foss")
+          '''
+              text = text[: default_config_open + 1] + dimension_strategy + text[default_config_open + 1 :]
+
+          path.write_text(text)
+          PY
+          popd
+
+      - name: Decode Android keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/readest-selfhost.jks
+        run: |
+          set -euo pipefail
+          for name in ANDROID_KEYSTORE_BASE64; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::$name secret is required"
+              exit 1
+            fi
+          done
+          base64 -d <<< "$ANDROID_KEYSTORE_BASE64" > "$ANDROID_KEYSTORE_PATH"
+
+      - name: Build Android APK(s)
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/readest-selfhost.jks
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ steps.signer.outputs.key_path }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ steps.signer.outputs.password }}
+          BUILD_MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          cd "$APP_DIR"
+          version=$(node -p "require('./package.json').version")
+          output_dir="dist/selfhost/android"
+          mkdir -p "$output_dir"
+          mode="${BUILD_MODE:-universal}"
+
+          if [ "$mode" = "universal" ] || [ "$mode" = "both" ]; then
+            pnpm tauri android build --apk
+            mapfile -t universal_apks < <(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*universal*release*.apk' | sort)
+            if [ "${#universal_apks[@]}" -ne 1 ]; then
+              echo "::error::Expected one universal release APK, found ${#universal_apks[@]}"
+              exit 1
+            fi
+            cp "${universal_apks[0]}" "$output_dir/Readest-Selfhost_${version}_universal.apk"
+          fi
+
+          if [ "$mode" = "split" ] || [ "$mode" = "both" ]; then
+            pnpm tauri android build --split-per-abi --apk
+            declare -A abi_to_asset=(
+              ["arm64-v8a"]="arm64"
+              ["armeabi-v7a"]="armv7"
+              ["x86_64"]="x64"
+              ["x86"]="x86"
+            )
+            mapfile -t apks < <(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*release*.apk' | sort)
+            for apk in "${apks[@]}"; do
+              mapfile -t apk_abis < <(unzip -Z1 "$apk" | sed -n 's#^lib/\([^/]*\)/.*#\1#p' | sort -u)
+              [ "${#apk_abis[@]}" -eq 1 ] || continue
+              asset_arch="${abi_to_asset[${apk_abis[0]}]:-}"
+              [ -n "$asset_arch" ] || continue
+              cp "$apk" "$output_dir/Readest-Selfhost_${version}_${asset_arch}.apk"
+            done
+          fi
+
+          build_tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          export PATH="$build_tools:$PATH"
+          echo "== produced APKs"
+          ls -la "$output_dir"
+          for apk in "$output_dir"/*.apk; do
+            echo "== $apk"
+            apksigner verify --verbose --print-certs "$apk" | grep -E 'Verified using|Signer #1 certificate SHA-256 digest' | sed 's/^/   /'
+            badging=$(aapt dump badging "$apk")
+            package_identifier=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<< "$badging")
+            package_version=$(sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p" <<< "$badging")
+            abis=$(unzip -Z1 "$apk" | sed -n 's#^lib/\([^/]*\)/.*#\1#p' | sort -u | tr '\n' ' ')
+            echo "   package=$package_identifier version=$package_version abis=$abis"
+            [ "$package_identifier" = "$SELFHOST_APP_IDENTIFIER" ] || { echo "::error::unexpected package id"; exit 1; }
+            [ "$package_version" = "$version" ] || { echo "::error::unexpected version"; exit 1; }
+            pnpm tauri signer sign "$apk"
+          done
+
+          universal_apk="$output_dir/Readest-Selfhost_${version}_universal.apk"
+          if [ -f "$universal_apk" ]; then
+            mapfile -t abis < <(unzip -Z1 "$universal_apk" | sed -n 's#^lib/\([^/]*\)/.*#\1#p' | sort -u)
+            if [ "${abis[*]}" != 'arm64-v8a armeabi-v7a x86 x86_64' ]; then
+              echo "::error::Unexpected universal ABI set: ${abis[*]:-none}"
+              exit 1
+            fi
+            echo "universal APK carries ABIs: ${abis[*]}"
+          fi
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: readest-selfhost-android-${{ inputs.mode || 'universal' }}
+          path: apps/readest-app/dist/selfhost/android/*
+          if-no-files-found: error
+          retention-days: 14
