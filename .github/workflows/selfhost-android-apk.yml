@@ -206,6 +206,15 @@ jobs:
           '''
               text = text[: default_config_open + 1] + dimension_strategy + text[default_config_open + 1 :]
 
+          # tauri-plugin-native-bridge also carries a `pen` dimension (BOOX pen
+          # SDK), so the app must name a default flavor for it too.
+          if 'missingDimensionStrategy("pen", "genericPen")' not in text:
+              _, default_config_open, _ = find_block(text, "    defaultConfig")
+              dimension_strategy = '''
+                  missingDimensionStrategy("pen", "genericPen")
+          '''
+              text = text[: default_config_open + 1] + dimension_strategy + text[default_config_open + 1 :]
+
           path.write_text(text)
           PY
           popd
