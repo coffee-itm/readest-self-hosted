@@ -6,7 +6,7 @@ import { useResponsiveSize } from '@/hooks/useResponsiveSize';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useCommandPalette } from '@/components/command-palette';
 import { RiFontSize, RiShareLine } from 'react-icons/ri';
-import { RiDashboardLine, RiTranslate } from 'react-icons/ri';
+import { RiDashboardLine, RiTranslate2 } from 'react-icons/ri';
 import { VscSymbolColor } from 'react-icons/vsc';
 import { PiDotsThreeVerticalBold, PiRobot, PiSpeakerHigh } from 'react-icons/pi';
 import { LiaHandPointerSolid } from 'react-icons/lia';
@@ -31,10 +31,15 @@ import Dialog from '@/components/Dialog';
 import DialogMenu from './DialogMenu';
 import ControlPanel from './ControlPanel';
 import LangPanel from './LangPanel';
+import ServerSettingsPanel from './ServerSettingsPanel';
 import MiscPanel from './MiscPanel';
 import AIPanel from './AIPanel';
 import TTSPanel from './TTSPanel';
-import ServerSettingsPanel from './ServerSettingsPanel';
+import {
+  SettingsSubPageBackScope,
+  stepBackSettingsSubPage,
+  trackSettingsScroll,
+} from './settingsSubPageBack';
 
 export type SettingsPanelType =
   | 'Font'
@@ -115,18 +120,13 @@ const SettingsDialog: React.FC<{ bookKey: string }> = ({ bookKey }) => {
     },
     {
       tab: 'Language',
-      icon: RiTranslate,
+      icon: RiTranslate2,
       label: _('Language'),
     },
     {
       tab: 'Integrations',
       icon: RiShareLine,
       label: _('Integrations'),
-    },
-    {
-      tab: 'Server',
-      icon: MdDns,
-      label: _('Server'),
     },
     {
       tab: 'AI',
@@ -138,6 +138,11 @@ const SettingsDialog: React.FC<{ bookKey: string }> = ({ bookKey }) => {
       tab: 'TTS',
       icon: PiSpeakerHigh,
       label: _('TTS'),
+    },
+    {
+      tab: 'Server',
+      icon: MdDns,
+      label: _('Server'),
     },
     {
       tab: 'Custom',
@@ -185,8 +190,10 @@ const SettingsDialog: React.FC<{ bookKey: string }> = ({ bookKey }) => {
       observer = new MutationObserver(apply);
       observer.observe(scroller, { attributeFilter: ['data-overlayscrollbars-viewport'] });
     }
+    const untrackSubPages = trackSettingsScroll(scroller);
 
     return () => {
+      untrackSubPages();
       if (observer) observer.disconnect();
       else savedScroll = { panel: activePanel, top: scroller.scrollTop };
       panel.style.visibility = '';
@@ -333,6 +340,15 @@ const SettingsDialog: React.FC<{ bookKey: string }> = ({ bookKey }) => {
     setSettingsDialogOpen(false);
   };
 
+  // Escape, Android Back and the mobile back arrow leave one level at a time:
+  // a sub-page (Manage Fonts, Voice Library, an integrations form…) steps back
+  // to the panel it was opened from, and only the panel itself closes the
+  // dialog. See settingsSubPageBack.tsx.
+  const handleBack = () => {
+    if (stepBackSettingsSubPage()) return;
+    handleClose();
+  };
+
   // handle activeSettingsItemId: switch to correct panel and scroll to item
   useEffect(() => {
     if (!activeSettingsItemId) return;
@@ -349,7 +365,6 @@ const SettingsDialog: React.FC<{ bookKey: string }> = ({ bookKey }) => {
         language: 'Language',
         ai: 'AI',
         integrations: 'Integrations',
-        server: 'Server',
         custom: 'Custom',
       };
       const panelKey = parts[1]?.toLowerCase();
@@ -472,7 +487,9 @@ const SettingsDialog: React.FC<{ bookKey: string }> = ({ bookKey }) => {
       <button
         onClick={handleClose}
         aria-label={_('Close')}
-        className={'bg-base-300/65 btn btn-ghost btn-circle hidden h-6 min-h-6 w-6 p-0 sm:flex'}
+        className={
+          'bg-base-300/65 eink:bg-transparent btn btn-ghost btn-circle hidden h-6 min-h-6 w-6 p-0 sm:flex'
+        }
       >
         <MdClose size={closeIconSize} />
       </button>
@@ -483,6 +500,8 @@ const SettingsDialog: React.FC<{ bookKey: string }> = ({ bookKey }) => {
     <Dialog
       isOpen={true}
       onClose={handleClose}
+      // Back steps out of a sub-page before it closes the dialog.
+      onBack={handleBack}
       // Settings sits in the overlay z-index scale (see ModalPortal.tsx) above
       // the RSVP immersive overlay (z-100) so dictionary management opened from
       // inside RSVP shows on top instead of behind it (#3235), and below the
@@ -504,8 +523,8 @@ const SettingsDialog: React.FC<{ bookKey: string }> = ({ bookKey }) => {
           <div className='-mt-2 flex w-full items-center justify-center pb-2 sm:hidden'>
             <button
               tabIndex={-1}
-              aria-label={_('Close')}
-              onClick={handleClose}
+              aria-label={_('Back')}
+              onClick={handleBack}
               className={
                 'btn btn-ghost btn-circle absolute left-3 flex h-8 min-h-8 w-8 hover:bg-transparent focus:outline-hidden'
               }
@@ -537,7 +556,7 @@ const SettingsDialog: React.FC<{ bookKey: string }> = ({ bookKey }) => {
                     title={label}
                     className={clsx(
                       'btn btn-ghost text-base-content btn-sm gap-1 px-2 max-[350px]:px-1',
-                      activePanel === tab ? 'btn-active' : '',
+                      activePanel === tab ? 'btn-active eink-bordered' : '',
                     )}
                     onClick={() => handleSetActivePanel(tab)}
                   >
@@ -570,54 +589,59 @@ const SettingsDialog: React.FC<{ bookKey: string }> = ({ bookKey }) => {
         </div>
       }
     >
-      <div
-        ref={panelRef}
-        role='group'
-        aria-label={`${_(currentPanel?.label || '')} - ${_('Settings')}`}
-      >
-        {activePanel === 'Font' && (
-          <FontPanel
-            bookKey={bookKey}
-            onRegisterReset={(fn) => registerResetFunction('Font', fn)}
-          />
-        )}
-        {activePanel === 'Layout' && (
-          <LayoutPanel
-            bookKey={bookKey}
-            onRegisterReset={(fn) => registerResetFunction('Layout', fn)}
-          />
-        )}
-        {activePanel === 'Theme' && (
-          <ThemePanel
-            bookKey={bookKey}
-            onRegisterReset={(fn) => registerResetFunction('Theme', fn)}
-          />
-        )}
-        {activePanel === 'Control' && (
-          <ControlPanel
-            bookKey={bookKey}
-            onRegisterReset={(fn) => registerResetFunction('Control', fn)}
-          />
-        )}
-        {activePanel === 'TTS' && (
-          <TTSPanel bookKey={bookKey} onRegisterReset={(fn) => registerResetFunction('TTS', fn)} />
-        )}
-        {activePanel === 'Language' && (
-          <LangPanel
-            bookKey={bookKey}
-            onRegisterReset={(fn) => registerResetFunction('Language', fn)}
-          />
-        )}
-        {activePanel === 'AI' && <AIPanel />}
-        {activePanel === 'Integrations' && <IntegrationsPanel />}
-        {activePanel === 'Server' && <ServerSettingsPanel />}
-        {activePanel === 'Custom' && (
-          <MiscPanel
-            bookKey={bookKey}
-            onRegisterReset={(fn) => registerResetFunction('Custom', fn)}
-          />
-        )}
-      </div>
+      <SettingsSubPageBackScope>
+        <div
+          ref={panelRef}
+          role='group'
+          aria-label={`${_(currentPanel?.label || '')} - ${_('Settings')}`}
+        >
+          {activePanel === 'Font' && (
+            <FontPanel
+              bookKey={bookKey}
+              onRegisterReset={(fn) => registerResetFunction('Font', fn)}
+            />
+          )}
+          {activePanel === 'Layout' && (
+            <LayoutPanel
+              bookKey={bookKey}
+              onRegisterReset={(fn) => registerResetFunction('Layout', fn)}
+            />
+          )}
+          {activePanel === 'Theme' && (
+            <ThemePanel
+              bookKey={bookKey}
+              onRegisterReset={(fn) => registerResetFunction('Theme', fn)}
+            />
+          )}
+          {activePanel === 'Control' && (
+            <ControlPanel
+              bookKey={bookKey}
+              onRegisterReset={(fn) => registerResetFunction('Control', fn)}
+            />
+          )}
+          {activePanel === 'TTS' && (
+            <TTSPanel
+              bookKey={bookKey}
+              onRegisterReset={(fn) => registerResetFunction('TTS', fn)}
+            />
+          )}
+          {activePanel === 'Language' && (
+            <LangPanel
+              bookKey={bookKey}
+              onRegisterReset={(fn) => registerResetFunction('Language', fn)}
+            />
+          )}
+          {activePanel === 'AI' && <AIPanel />}
+          {activePanel === 'Integrations' && <IntegrationsPanel />}
+          {activePanel === 'Server' && <ServerSettingsPanel />}
+          {activePanel === 'Custom' && (
+            <MiscPanel
+              bookKey={bookKey}
+              onRegisterReset={(fn) => registerResetFunction('Custom', fn)}
+            />
+          )}
+        </div>
+      </SettingsSubPageBackScope>
     </Dialog>
   );
 };

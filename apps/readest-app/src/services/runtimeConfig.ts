@@ -17,15 +17,33 @@ declare global {
   }
 }
 
+// Where /runtime-config.js saves the config it sets, for the next page load.
+export const RUNTIME_CONFIG_STORAGE_KEY = 'readest-runtime-config';
+
+// On a cached page load a web build's chunks can run before /runtime-config.js,
+// and modules such as utils/supabase.ts read the config as they load. Until the
+// script has run, use the config the last load saved, not the build's defaults
+// (Readest Cloud).
+const getSavedRuntimeConfig = (): ReadestRuntimeConfig | undefined => {
+  if (process.env['NEXT_PUBLIC_APP_PLATFORM'] !== 'web') return undefined;
+  try {
+    const saved = localStorage.getItem(RUNTIME_CONFIG_STORAGE_KEY);
+    return saved ? JSON.parse(saved) : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 const shouldUseCustomServerConfig = () => process.env['NEXT_PUBLIC_APP_PLATFORM'] === 'tauri';
 
 export const getRuntimeConfig = (): ReadestRuntimeConfig | undefined => {
   if (typeof window === 'undefined') return undefined;
+  const config = window.__READEST_RUNTIME_CONFIG ?? getSavedRuntimeConfig();
   if (shouldUseCustomServerConfig()) {
     const customConfig = getCustomServerRuntimeConfig();
-    if (customConfig) return { ...window.__READEST_RUNTIME_CONFIG, ...customConfig };
+    if (customConfig) return { ...config, ...customConfig };
   }
-  return window.__READEST_RUNTIME_CONFIG;
+  return config;
 };
 
 export const getServerRuntimeConfig = (): ReadestRuntimeConfig => ({
